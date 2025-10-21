@@ -31,9 +31,6 @@ from configs.serverless_config_handler import InstructTextDatasetType, DpoDatase
 
 TIME_LIMIT_LEEWAY = 15
 DO_FULL_TRAINING = True
-DO_SFT_PRETRAIN = True
-SFT_PRETRAIN_TIME = 0
-PERCENT_TIME_FOR_PRETRAIN = 0.2
 DO_THROUGHPUT_PROBE = True
 THROUGHPUT_PROBE_TIME = 8
 DO_EVAL_PROBE = True
@@ -123,141 +120,6 @@ def patch_model_metadata(output_dir: str, base_model_id: str):
         print(f"Error updating metadata: {e}", flush=True)
         pass
 
-def run_sft_pretrain(base_config_path: str, minutes: int = 15) -> str | None:
-    """
-    Run a short SFT pretraining pass when the primary task is DPO.
-
-    - Builds a derivative SFT config from the base YAML (DPO) with:
-      * minimal step/time budget
-      * separate output_dir subfolder "sft_pretrain"
-      * dataset field mapping inferred from DPO config
-
-    Returns:
-      Path to the final saved model
-    """
-
-    print(f"Running SFT Pretrain for {minutes}m...", flush=True)
-    # Load the existing (DPO) config
-    with open(base_config_path, "r") as f:
-        base_cfg = yaml.safe_load(f)
-
-    # Build SFT config derivative
-    sft_cfg = dict(base_cfg)
-
-    # Compute short time budget via required_finish_time
-    sft_cfg["required_finish_time"] = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat()
-
-    sft_cfg["save_total_limit"] = 1
-    sft_cfg["main_training_run"] = False
-    sft_cfg["logging_steps"] = 10
-
-    # set a reasonable LR for SFT
-    sft_cfg["sft_pretrain"] = True
-    sft_cfg["learning_rate"] = 6e-4
-
-    # Separate output dir to avoid interfering with main run
-    base_out = "/app/checkpoints"
-    sft_cfg["output_dir"] = os.path.join(base_out, "sft_pretrain")
-
-    # Write SFT config
-    sft_cfg_path = base_config_path.replace(".yml", "_sft_pretrain.yml")
-    with open(sft_cfg_path, "w") as f:
-        yaml.safe_dump(sft_cfg, f)
-
-    if DO_THROUGHPUT_PROBE:
-        # Run throughput probe to determine our steps per minute and adjust max_steps and warmup ratio
-        print("--- STARTING SFT PRETRAIN THROUGHPUT PROBE ---\n", flush=True)
-        try:
-            steps_per_minute = run_throughput_probe(sft_cfg_path, minutes=THROUGHPUT_PROBE_TIME)
-            if steps_per_minute != 0.0:
-                print(f"THROUGHPUT FOUND: {steps_per_minute} spm\n", flush=True)
-                add_throughput_information(sft_cfg_path, steps_per_minute)
-            else:
-                print(f"THROUGHPUT NOT FOUND DURING PROBE\n", flush=True)
-                add_throughput_information(sft_cfg_path, 0.0)
-        except Exception as e:
-            print(f"Throughput Probe encountered an error and will be skipped: {e}", flush=True)
-            add_throughput_information(sft_cfg_path, 0.0)
-    else:
-        add_throughput_information(sft_cfg_path, 0.0)
-    time.sleep(1)
-
-    # EVAL PROBE =======================================================
-    if DO_EVAL_PROBE:
-        # Run eval probe to determine our eval time
-        print("--- STARTING SFT PRETRAIN EVAL PROBE ---\n", flush=True)
-        try:
-            eval_time = run_eval_probe(sft_cfg_path, minutes=EVAL_PROBE_TIME)
-            if eval_time != 0.0:
-                print(f"EVAL TIME FOUND: {eval_time}s/eval\n", flush=True)
-                add_eval_time_information(sft_cfg_path, eval_time)
-            else:
-                print(f"EVAL TIME NOT FOUND DURING PROBE\n", flush=True)
-                add_eval_time_information(sft_cfg_path, 0.0)
-        except Exception as e:
-            print(f"Eval Probe encountered an error and will be skipped: {e}", flush=True)
-            add_eval_time_information(sft_cfg_path, 0.0)
-    else:
-        add_eval_time_information(sft_cfg_path, 0.0)
-    time.sleep(1)
-
-    # Launch a short SFT training
-    path_to_train_file = "/workspace/training/train.py"
-    num_gpus = torch.cuda.device_count()
-    if num_gpus == 1:
-        cmd = [
-            "accelerate", "launch",
-            "--mixed_precision", "bf16",
-            "--num_processes", str(num_gpus),
-            path_to_train_file,
-            "--config", str(sft_cfg_path),
-        ]
-    else:
-        cmd = [
-            "accelerate", "launch",
-            "--multi_gpu",
-            "--mixed_precision", "bf16",
-            "--num_processes", str(num_gpus),
-            path_to_train_file,
-            "--config", str(sft_cfg_path),
-        ]
-
-    print("--- STARTING SHORT SFT PRETRAIN ---\n", flush=True)
-    proc = None
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1
-        )
-        for line in proc.stdout:
-            print(line, end="", flush=True)
-        rc = proc.wait()
-        if rc != 0:
-            # Raise so the caller can decide how to handle pretrain failure
-            raise subprocess.CalledProcessError(rc, cmd)
-    except Exception as e:
-        print(f"SFT pretrain failed: {e}", flush=True)
-        # Bubble up to the caller
-        raise
-    finally:
-        try:
-            if proc and proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=10)
-                except Exception:
-                    proc.kill()
-        except Exception:
-            pass
-        cleanup_resources()
-        time.sleep(GPU_CLEANUP_WAIT_TIME)
-
-    print("--- SFT PRETRAIN FINISHED ---\n", flush=True)
-    return sft_cfg["output_dir"]
-    
 def run_throughput_probe(base_config_path: str, minutes: int = 5):
     """
     Run a short time-limited training to estimate steps-per-minute using the base YAML config.
@@ -575,16 +437,12 @@ async def main():
     
     if args.testing:
         print("===== TESTING IS ENABLED ON THIS RUN! =====", flush=True)
-        global DO_SFT_PRETRAIN
-        global SFT_PRETRAIN_TIME
         global DO_THROUGHPUT_PROBE
         global THROUGHPUT_PROBE_TIME
         global DO_EVAL_PROBE
         global EVAL_PROBE_TIME
         global DO_HPO
         global DO_FULL_TRAINING
-        DO_SFT_PRETRAIN = True
-        SFT_PRETRAIN_TIME = 2
         DO_THROUGHPUT_PROBE = False
         THROUGHPUT_PROBE_TIME = 1
         DO_EVAL_PROBE = False
@@ -622,22 +480,6 @@ async def main():
     config_path = f"/workspace/configs/{args.task_id}.yml"
     config = setup_config(dataset_path, args.model, dataset_type, args.task_id, args.expected_repo_name, required_finish_time, testing=args.testing)
 
-
-    # SFT PRETRAINING STEP FOR DPO ==========================================
-    if config['rl'] == "dpo" and DO_SFT_PRETRAIN:
-        # Calculate time budget
-        if SFT_PRETRAIN_TIME == 0:
-            time_remaining = required_finish_time_dt - datetime.now(timezone.utc)
-            seconds_remaining = max(0.0, time_remaining.total_seconds() * PERCENT_TIME_FOR_PRETRAIN)
-            minutes_for_pretrain = math.floor(seconds_remaining/60)
-        else:
-            minutes_for_pretrain = SFT_PRETRAIN_TIME
-        try:
-            new_model_location = run_sft_pretrain(config_path, minutes=minutes_for_pretrain)
-            modify_model_location(config_path, new_model_location)
-        except Exception as e:
-            print(f"SFT pretrain encountered an error and will be skipped: {e}", flush=True)
-    time.sleep(1)
 
 
     # THROUGHPUT PROBE =======================================================
